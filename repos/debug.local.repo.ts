@@ -1,0 +1,66 @@
+import { getDb } from "@/lib/db";
+
+export async function debugDumpLocalTables() {
+  const db = await getDb();
+
+  const profiles = await db.getAllAsync<any>(`SELECT * FROM profiles`);
+  const athlete = await db.getAllAsync<any>(`SELECT * FROM athlete_profiles`);
+  const coach = await db.getAllAsync<any>(`SELECT * FROM coach_profiles`);
+  const workouts = await db.getAllAsync<any>(
+    `SELECT * FROM workout_logs_local`
+  );
+  const outbox = await db.getAllAsync<any>(`SELECT * FROM outbox`);
+
+  console.log("\n===== LOCAL SQLITE DUMP =====");
+  console.log("profiles:", profiles);
+  console.log("athlete_profiles:", athlete);
+  console.log("coach_profiles:", coach);
+  console.log("outbox:", outbox);
+  console.log("workouts: ", workouts);
+  console.log("===== END DUMP =====\n");
+}
+
+export async function purgeAllLocalData() {
+  const db = await getDb();
+
+  await db.execAsync("BEGIN;");
+  try {
+    // Order matters if foreign keys are enforced
+    await db.runAsync(`DELETE FROM outbox`);
+    await db.runAsync(`DELETE FROM sync_state`);
+
+    await db.runAsync(`DELETE FROM athlete_profiles`);
+    await db.runAsync(`DELETE FROM coach_profiles`);
+    await db.runAsync(`DELETE FROM profiles`);
+
+    // Later:
+    // await db.runAsync(`DELETE FROM workouts`);
+    // await db.runAsync(`DELETE FROM workout_days`);
+    // await db.runAsync(`DELETE FROM sets`);
+    // etc.
+
+    await db.execAsync("COMMIT;");
+  } catch (e) {
+    await db.execAsync("ROLLBACK;");
+    throw e;
+  }
+}
+
+export async function devWipeWorkouts() {
+  const db = await getDb();
+
+  await db.execAsync(`
+    PRAGMA foreign_keys = OFF;
+
+    DELETE FROM workout_logs_local;
+    DELETE FROM outbox;
+
+    -- If you have child tables (only if you use them):
+    -- DELETE FROM workout_exercises;
+    -- DELETE FROM workout_sets;
+
+    PRAGMA foreign_keys = ON;
+  `);
+
+  console.log("✅ wiped workout_logs (+ outbox)");
+}
