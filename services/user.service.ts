@@ -7,12 +7,24 @@
 // - athlete.update.service.ts
 // - coach.update.service.ts
 
-import NetInfo from "@react-native-community/netinfo";
+import { getDb } from "@/lib/db";
 import { supabase } from "@/lib/supabase";
 import { athleteProfileLocalRepo } from "@/repos/athleteProfile.local.repo";
 import { coachProfileLocalRepo } from "@/repos/coachProfile.local.repo";
 import { outboxLocalRepo } from "@/repos/outbox.local.repo";
 import { profileLocalRepo } from "@/repos/profile.local.repo";
+import {
+  LocalWorkoutLogStatus,
+  workoutLocalRepo,
+} from "@/repos/workout.local.repo";
+import { workoutExerciseMetricsLocalRepo } from "@/repos/workoutExerciseMetrics.local.repo";
+import { workoutExerciseLocalRepo } from "@/repos/workoutExercises.local.repo";
+import { workoutMetricsLocalRepo } from "@/repos/workoutMetrics.local.repo";
+import {
+  SetType,
+  WeightUnit,
+  workoutSetLocalRepo,
+} from "@/repos/workoutSets.local.repo";
 import { syncService } from "@/services/sync.service";
 import type {
   AthleteProfile,
@@ -20,6 +32,7 @@ import type {
   CoachingFormat,
   Profile,
 } from "@/types/database.types";
+import NetInfo from "@react-native-community/netinfo";
 
 // -------------------- network --------------------
 export async function isOnline() {
@@ -225,9 +238,59 @@ export type CoachProfileDraft = {
   certifications: string;
 };
 
+function chunk<T>(arr: T[], size: number) {
+  const out: T[][] = [];
+  for (let i = 0; i < arr.length; i += size) out.push(arr.slice(i, i + size));
+  return out;
+}
+
+function mapWorkoutStatus(remote: any): LocalWorkoutLogStatus {
+  const s = String(remote ?? "").toLowerCase();
+  if (s === "draft") return "draft";
+  if (s === "in_progress") return "in_progress";
+  if (s === "completed") return "completed";
+
+  // remote might use discarded/canceled/cancelled
+  if (s === "discarded" || s === "canceled" || s === "cancelled")
+    return "cancelled";
+
+  return "completed";
+}
+
+function mapWeightUnit(remote: any): WeightUnit | null {
+  if (remote == null) return null;
+  const s = String(remote).toLowerCase();
+  if (s === "kg" || s === "kgs") return "kg";
+  if (s === "lb" || s === "lbs") return "lbs";
+  return null;
+}
+
+function mapSetType(remote: any): SetType {
+  const s = String(remote ?? "").toLowerCase();
+  if (s === "warmup") return "warmup";
+  if (s === "working") return "working";
+  if (s === "backoff") return "backoff";
+  if (s === "amrap") return "amrap";
+  if (s === "other") return "other";
+  return "working";
+}
+
+function asJsonString(v: any): string | null {
+  if (v == null) return null;
+  if (typeof v === "string") return v;
+  try {
+    return JSON.stringify(v);
+  } catch {
+    return null;
+  }
+}
+
 class UserService {
   // ---------- profile ----------
-  async getProfile(userId: string, opts: { refresh?: boolean } = {}): Promise<Profile | null> {
+  async getProfile(
+    userId: string,
+    opts: { refresh?: boolean } = {}
+  ): Promise<Profile | null> {
     const localRow = await profileLocalRepo.getById(userId);
     const local = localRow ? localToProfile(localRow) : null;
 
@@ -246,7 +309,9 @@ class UserService {
     }
 
     if (data) {
-      await profileLocalRepo.upsert(profileToLocalInput(data as Profile), { source: "remote" });
+      await profileLocalRepo.upsert(profileToLocalInput(data as Profile), {
+        source: "remote",
+      });
       return data as Profile;
     }
 
@@ -254,7 +319,10 @@ class UserService {
   }
 
   // ---------- role profiles ----------
-  async getAthleteProfile(userId: string, opts: { refresh?: boolean } = {}): Promise<AthleteProfile | null> {
+  async getAthleteProfile(
+    userId: string,
+    opts: { refresh?: boolean } = {}
+  ): Promise<AthleteProfile | null> {
     const localRow = await athleteProfileLocalRepo.getById(userId);
     const local = localRow ? localToAthleteProfile(localRow) : null;
 
@@ -294,11 +362,17 @@ class UserService {
       instagram_handle: (data as any).instagram_handle ?? null,
     };
 
-    await athleteProfileLocalRepo.upsert(athleteProfileToLocalInput(normalized), { source: "remote" });
+    await athleteProfileLocalRepo.upsert(
+      athleteProfileToLocalInput(normalized),
+      { source: "remote" }
+    );
     return normalized;
   }
 
-  async getCoachProfile(userId: string, opts: { refresh?: boolean } = {}): Promise<CoachProfile | null> {
+  async getCoachProfile(
+    userId: string,
+    opts: { refresh?: boolean } = {}
+  ): Promise<CoachProfile | null> {
     const localRow = await coachProfileLocalRepo.getById(userId);
     const local = localRow ? localToCoachProfile(localRow) : null;
 
@@ -326,7 +400,8 @@ class UserService {
       years_coaching: (data as any).years_coaching ?? null,
       biography: (data as any).biography ?? null,
       specialties: normalizeRemoteArray((data as any).specialties),
-      coaching_format: ((data as any).coaching_format ?? null) as CoachingFormat | null,
+      coaching_format: ((data as any).coaching_format ??
+        null) as CoachingFormat | null,
       accepting_new: Boolean((data as any).accepting_new),
       athlete_levels: normalizeRemoteArray((data as any).athlete_levels),
       location: (data as any).location ?? null,
@@ -337,8 +412,215 @@ class UserService {
       gender: (data as any).gender ?? null,
     };
 
-    await coachProfileLocalRepo.upsert(coachProfileToLocalInput(normalized), { source: "remote" });
+    await coachProfileLocalRepo.upsert(coachProfileToLocalInput(normalized), {
+      source: "remote",
+    });
     return normalized;
+  }
+
+  // ---------- workouts hydration ----------
+  private async hydrateWorkoutsFromServer(
+    userId: string,
+    opts?: { limit?: number }
+  ) {
+    if (!(await isOnline())) return;
+
+    const limit = opts?.limit ?? 200; // keep login fast
+    const pageSize = 200;
+
+    // 1) Pull workouts (paged)
+    const workouts: any[] = [];
+    for (let from = 0; workouts.length < limit; from += pageSize) {
+      const to = from + pageSize - 1;
+
+      const { data, error } = await supabase
+        .from("workouts")
+        .select("*")
+        .eq("athlete_id", userId)
+        .order("ended_at", { ascending: false, nullsFirst: true })
+        .order("updated_at", { ascending: false })
+        .range(from, to);
+
+      if (error) throw error;
+      if (!data || data.length === 0) break;
+
+      workouts.push(...data);
+      if (data.length < pageSize) break;
+    }
+
+    if (workouts.length === 0) return;
+
+    const workoutIds = workouts.map((w) => w.id).filter(Boolean);
+
+    // 2) Pull workout_exercises for those workouts (chunked)
+    const workoutExercises: any[] = [];
+    for (const ids of chunk(workoutIds, 100)) {
+      const { data, error } = await supabase
+        .from("workout_exercises")
+        .select("*")
+        .in("workout_id", ids)
+        .order("workout_id", { ascending: true })
+        .order("order_index", { ascending: true });
+
+      if (error) throw error;
+      if (data?.length) workoutExercises.push(...data);
+    }
+
+    const workoutExerciseIds = workoutExercises
+      .map((we) => we.id)
+      .filter(Boolean);
+
+    // 3) Pull workout_sets (chunked)
+    const workoutSets: any[] = [];
+    for (const ids of chunk(workoutExerciseIds, 200)) {
+      const { data, error } = await supabase
+        .from("workout_sets")
+        .select("*")
+        .in("workout_exercise_id", ids)
+        .order("workout_exercise_id", { ascending: true })
+        .order("order_index", { ascending: true });
+
+      if (error) throw error;
+      if (data?.length) workoutSets.push(...data);
+    }
+
+    // 4) Optional metrics (keep these blocks only if you actually have these remote tables)
+    const workoutMetrics: any[] = [];
+    for (const ids of chunk(workoutIds, 200)) {
+      const { data, error } = await supabase
+        .from("workout_metrics")
+        .select("*")
+        .in("workout_id", ids);
+
+      if (error) throw error;
+      if (data?.length) workoutMetrics.push(...data);
+    }
+
+    const workoutExerciseMetrics: any[] = [];
+    for (const ids of chunk(workoutExerciseIds, 200)) {
+      const { data, error } = await supabase
+        .from("workout_exercise_metrics")
+        .select("*")
+        .in("workout_exercise_id", ids);
+
+      if (error) throw error;
+      if (data?.length) workoutExerciseMetrics.push(...data);
+    }
+
+    // 5) Upsert locally in one transaction
+    const db = await getDb();
+    await db.execAsync("BEGIN;");
+    try {
+      // Workouts
+      for (const w of workouts) {
+        const started_at =
+          w.started_at ?? w.created_at ?? new Date().toISOString();
+
+        await workoutLocalRepo.upsert(
+          {
+            id: w.id,
+            athlete_id: w.athlete_id,
+            status: mapWorkoutStatus(w.status),
+            title_snapshot: w.title_snapshot ?? "Workout",
+            started_at,
+            ended_at: w.ended_at ?? null,
+            duration_sec: w.duration_sec ?? null,
+            template_id: w.template_id ?? null,
+            notes: w.notes ?? null,
+          },
+          { source: "remote" }
+        );
+      }
+
+      // Workout exercises
+      for (const we of workoutExercises) {
+        await workoutExerciseLocalRepo.upsert(
+          {
+            id: we.id,
+            workout_id: we.workout_id,
+            name_snapshot: we.name_snapshot ?? "Exercise",
+            order_index: we.order_index ?? 0,
+
+            exercise_source: we.exercise_source ?? null,
+            exercise_id: we.exercise_id ?? null,
+            category_snapshot: we.category_snapshot ?? null,
+            equipment_snapshot: we.equipment_snapshot ?? null,
+            variation_snapshot: we.variation_snapshot ?? null,
+            notes: we.notes ?? null,
+          },
+          { source: "remote" }
+        );
+      }
+
+      // Workout sets
+      for (const ws of workoutSets) {
+        await workoutSetLocalRepo.upsert(
+          {
+            id: ws.id,
+            workout_exercise_id: ws.workout_exercise_id,
+            order_index: ws.order_index ?? 0,
+            set_type: mapSetType(ws.set_type),
+            is_completed: ws.is_completed ? 1 : 0,
+
+            reps: ws.reps ?? null,
+            weight: ws.weight ?? null,
+            weight_unit: mapWeightUnit(ws.weight_unit),
+            rpe: ws.rpe ?? null,
+            rir: ws.rir ?? null,
+            rest_sec: ws.rest_sec ?? null,
+            tempo: ws.tempo ?? null,
+            notes: ws.notes ?? null,
+          },
+          { source: "remote" }
+        );
+      }
+
+      // Workout metrics (optional)
+      for (const m of workoutMetrics) {
+        await workoutMetricsLocalRepo.upsert(
+          {
+            workout_id: m.workout_id,
+            exercise_count: m.exercise_count ?? 0,
+            set_count_total: m.set_count_total ?? 0,
+            set_count_completed: m.set_count_completed ?? 0,
+            rep_count_total: m.rep_count_total ?? 0,
+            total_weight: m.total_weight ?? 0,
+            max_weight: m.max_weight ?? null,
+            avg_rpe: m.avg_rpe ?? null,
+            has_notes: m.has_notes ? 1 : 0,
+            total_weight_by_category_json: asJsonString(
+              m.total_weight_by_category_json ?? m.total_weight_by_category
+            ),
+            set_count_by_category_json: asJsonString(
+              m.set_count_by_category_json ?? m.set_count_by_category
+            ),
+          },
+          { source: "remote" }
+        );
+      }
+
+      // Workout exercise metrics (optional)
+      for (const em of workoutExerciseMetrics) {
+        await workoutExerciseMetricsLocalRepo.upsert(
+          {
+            workout_exercise_id: em.workout_exercise_id,
+            set_count_total: em.set_count_total ?? 0,
+            set_count_completed: em.set_count_completed ?? 0,
+            rep_count_total: em.rep_count_total ?? 0,
+            total_weight: em.total_weight ?? 0,
+            max_weight: em.max_weight ?? null,
+            avg_rpe: em.avg_rpe ?? null,
+            top_set_e1rm: em.top_set_e1rm ?? null,
+          },
+          { source: "remote" }
+        );
+      }
+
+      await db.execAsync("COMMIT;");
+    } catch (e) {
+      await db.execAsync("ROLLBACK;");
+      throw e;
+    }
   }
 
   /**
@@ -353,8 +635,14 @@ class UserService {
 
     if (profile.role === "athlete") {
       await this.getAthleteProfile(userId, { refresh: true });
+
+      // hydrate workout history on login for athletes
+      await this.hydrateWorkoutsFromServer(userId, { limit: 200 });
     } else {
       await this.getCoachProfile(userId, { refresh: true });
+
+      // If coaches should also see their own logged workouts, uncomment:
+      // await this.hydrateWorkoutsFromServer(userId, { limit: 200 });
     }
   }
 
@@ -439,22 +727,27 @@ class UserService {
       updated_at: now,
     });
 
-    await outboxLocalRepo.enqueue("athlete_profiles", args.profile.id, "upsert", {
-      id: args.profile.id,
-      date_of_birth,
-      gender,
-      height_cm,
-      weight_unit,
-      distance_unit,
-      experience_level,
-      goals,
-      federation,
-      country,
-      biography,
-      weight_class,
-      primary_sport,
-      instagram_handle: instagram_handleOrNull,
-    });
+    await outboxLocalRepo.enqueue(
+      "athlete_profiles",
+      args.profile.id,
+      "upsert",
+      {
+        id: args.profile.id,
+        date_of_birth,
+        gender,
+        height_cm,
+        weight_unit,
+        distance_unit,
+        experience_level,
+        goals,
+        federation,
+        country,
+        biography,
+        weight_class,
+        primary_sport,
+        instagram_handle: instagram_handleOrNull,
+      }
+    );
 
     await syncService.kick();
   }
@@ -477,7 +770,8 @@ class UserService {
     const specialties = uniqueStrings(args.draft.specialties ?? []);
     const athlete_levels = uniqueStrings(args.draft.athlete_levels ?? []);
 
-    const coaching_format = (args.draft.coaching_format || null) as CoachingFormat | null;
+    const coaching_format = (args.draft.coaching_format ||
+      null) as CoachingFormat | null;
 
     const instagram_handle = normalizeHandle(args.draft.instagram_handle);
     const website = (args.draft.website || "").trim();
@@ -554,7 +848,8 @@ class UserService {
 export const userService = new UserService();
 
 // ----- Backwards-compatible named exports (minimize refactor churn) -----
-export const hydrateUserFromServer = (userId: string) => userService.hydrateUserFromServer(userId);
+export const hydrateUserFromServer = (userId: string) =>
+  userService.hydrateUserFromServer(userId);
 export const saveAthleteProfileEdits = (args: {
   profile: Profile;
   athleteProfile: AthleteProfile | null;

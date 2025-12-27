@@ -1,3 +1,4 @@
+// db.ts (or wherever you keep your SQLite bootstrapping)
 import * as SQLite from "expo-sqlite";
 import "react-native-url-polyfill/auto";
 
@@ -28,8 +29,6 @@ async function migrate(db: SQLite.SQLiteDatabase) {
     await db.execAsync("BEGIN;");
     try {
       await db.execAsync(createV1SchemaSql);
-
-      // set schema version
       await db.execAsync("PRAGMA user_version = 1;");
       await db.execAsync("COMMIT;");
       version = 1;
@@ -51,8 +50,26 @@ async function migrate(db: SQLite.SQLiteDatabase) {
       throw e;
     }
   }
+
+  // V3: normalized workout tables (workouts / workout_exercises / workout_sets + metrics)
+  if (version < 3) {
+    await db.execAsync("BEGIN;");
+    try {
+      await db.execAsync(createV3SchemaSql);
+      await db.execAsync("PRAGMA user_version = 3;");
+      await db.execAsync("COMMIT;");
+      version = 3;
+    } catch (e) {
+      await db.execAsync("ROLLBACK;");
+      throw e;
+    }
+  }
 }
 
+/**
+ * V1: profiles + athlete_profiles + coach_profiles + outbox + sync_state
+ * (unchanged from your snippet, kept as-is)
+ */
 const createV1SchemaSql = `
 -- Profiles (mirrors public.profiles)
 CREATE TABLE IF NOT EXISTS profiles (
@@ -96,7 +113,7 @@ CREATE TABLE IF NOT EXISTS athlete_profiles (
   created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
 
   -- local-only
-  updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')), -- helpful for sync even if server table doesn't
+  updated_at TEXT DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   dirty INTEGER NOT NULL DEFAULT 0,
   last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
   deleted_at TEXT,
@@ -136,7 +153,7 @@ CREATE TABLE IF NOT EXISTS coach_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_coach_dirty ON coach_profiles(dirty);
 
--- Outbox queue for offline changes
+-- Outbox queue for offline changes (keep for non-workout entities; workouts will upload only on Save)
 CREATE TABLE IF NOT EXISTS outbox (
   id TEXT PRIMARY KEY,
   table_name TEXT NOT NULL,
@@ -150,59 +167,18 @@ CREATE TABLE IF NOT EXISTS outbox (
 
 CREATE INDEX IF NOT EXISTS idx_outbox_created ON outbox(created_at);
 
--- Sync state
+-- Sync state (for tables you sync continuously)
 CREATE TABLE IF NOT EXISTS sync_state (
   table_name TEXT PRIMARY KEY,
   last_synced_at TEXT NOT NULL
 );
 `;
 
+/**
+ * V2: exercise catalog (global + user exercises merged)
+ * (kept from your snippet)
+ */
 const createV2SchemaSql = `
--- Workout logs (one row per session)
-CREATE TABLE IF NOT EXISTS workout_logs_local (
-  id TEXT PRIMARY KEY,
-  athlete_id TEXT NOT NULL,
-  status TEXT NOT NULL,                 -- draft | in_progress | completed | cancelled
-  title_snapshot TEXT NOT NULL,
-  template_id TEXT,
-  started_at TEXT NOT NULL,
-  ended_at TEXT,
-  duration_sec INTEGER,
-  payload_json TEXT NOT NULL,
-
-  -- finish-time analytics columns
-  exercise_count INTEGER NOT NULL DEFAULT 0,
-  set_count_total INTEGER NOT NULL DEFAULT 0,
-  set_count_completed INTEGER NOT NULL DEFAULT 0,
-  rep_count_total INTEGER NOT NULL DEFAULT 0,
-  total_volume REAL NOT NULL DEFAULT 0,
-  max_weight REAL,
-  avg_rpe REAL,
-  volume_by_category_json TEXT,
-  sets_by_category_json TEXT,
-  has_notes INTEGER NOT NULL DEFAULT 0,
-
-  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-
-  -- local-only
-  dirty INTEGER NOT NULL DEFAULT 0,
-  last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
-  last_synced_at TEXT,
-  deleted_at TEXT,
-  sync_error TEXT
-);
-
-CREATE INDEX IF NOT EXISTS idx_workout_logs_athlete_ended
-  ON workout_logs_local(athlete_id, ended_at DESC);
-
-CREATE INDEX IF NOT EXISTS idx_workout_logs_athlete_status
-  ON workout_logs_local(athlete_id, status);
-
-CREATE INDEX IF NOT EXISTS idx_workout_logs_dirty
-  ON workout_logs_local(dirty);
-
--- Exercise catalog (global + user exercises merged)
 CREATE TABLE IF NOT EXISTS exercise_catalog (
   source TEXT NOT NULL,             -- global | user
   id TEXT NOT NULL,
@@ -228,4 +204,201 @@ CREATE INDEX IF NOT EXISTS idx_ex_catalog_name_lc ON exercise_catalog(name_lc);
 CREATE INDEX IF NOT EXISTS idx_ex_catalog_category ON exercise_catalog(category);
 CREATE INDEX IF NOT EXISTS idx_ex_catalog_user ON exercise_catalog(user_id);
 CREATE INDEX IF NOT EXISTS idx_ex_catalog_dirty ON exercise_catalog(dirty);
+`;
+
+/**
+ * V3: normalized workout tracking + analytics tables.
+ * Notes:
+ * - No "tonnage" wording; uses total_weight and total_weight_by_* json.
+ * - Soft delete supported via deleted_at (you can still hard-delete if you want).
+ * - Workouts are meant to upload to Supabase only when user presses Save.
+ */
+const createV3SchemaSql = `
+-- If you previously had the old monolithic workout table in dev, drop it (safe for fresh rebuilds).
+DROP TABLE IF EXISTS workout_logs_local;
+
+-- Workouts (one row per session)
+CREATE TABLE IF NOT EXISTS workouts_local (
+  id TEXT PRIMARY KEY,
+  athlete_id TEXT NOT NULL,
+  status TEXT NOT NULL,               -- draft | in_progress | completed | discarded
+  title_snapshot TEXT NOT NULL DEFAULT 'Workout',
+  template_id TEXT,
+  notes TEXT,
+
+  started_at TEXT NOT NULL,
+  ended_at TEXT,
+  duration_sec INTEGER,
+
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  -- local-only
+  dirty INTEGER NOT NULL DEFAULT 0,
+  last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  last_synced_at TEXT,                -- set after successful "Save upload"
+  deleted_at TEXT,
+  sync_error TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_workouts_athlete_ended
+  ON workouts_local(athlete_id, ended_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_workouts_athlete_status
+  ON workouts_local(athlete_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_workouts_dirty
+  ON workouts_local(dirty);
+
+CREATE INDEX IF NOT EXISTS idx_workouts_deleted
+  ON workouts_local(deleted_at);
+
+-- Workout Exercises (one row per exercise instance within a workout; same exercise can appear multiple times)
+CREATE TABLE IF NOT EXISTS workout_exercises_local (
+  id TEXT PRIMARY KEY,
+  workout_id TEXT NOT NULL,
+
+  -- Optional link to exercise_catalog (recommended). If you don't have a catalog entry, keep these NULL and rely on snapshots.
+  exercise_source TEXT,               -- global | user (matches exercise_catalog.source)
+  exercise_id TEXT,                   -- matches exercise_catalog.id
+
+  -- Snapshots at time of workout (important for history if catalog changes)
+  name_snapshot TEXT NOT NULL,
+  category_snapshot TEXT,
+  equipment_snapshot TEXT,
+  variation_snapshot TEXT,
+  notes TEXT,
+
+  order_index INTEGER NOT NULL DEFAULT 0,
+
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  -- local-only
+  dirty INTEGER NOT NULL DEFAULT 0,
+  last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  deleted_at TEXT,
+  sync_error TEXT,
+
+  FOREIGN KEY (workout_id) REFERENCES workouts_local(id) ON DELETE CASCADE,
+  FOREIGN KEY (exercise_source, exercise_id) REFERENCES exercise_catalog(source, id) ON UPDATE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_wex_workout_order
+  ON workout_exercises_local(workout_id, order_index);
+
+CREATE INDEX IF NOT EXISTS idx_wex_workout
+  ON workout_exercises_local(workout_id);
+
+CREATE INDEX IF NOT EXISTS idx_wex_catalog
+  ON workout_exercises_local(exercise_source, exercise_id);
+
+CREATE INDEX IF NOT EXISTS idx_wex_dirty
+  ON workout_exercises_local(dirty);
+
+CREATE INDEX IF NOT EXISTS idx_wex_deleted
+  ON workout_exercises_local(deleted_at);
+
+-- Workout Sets (one row per set)
+CREATE TABLE IF NOT EXISTS workout_sets_local (
+  id TEXT PRIMARY KEY,
+  workout_exercise_id TEXT NOT NULL,
+
+  order_index INTEGER NOT NULL DEFAULT 0,
+  set_type TEXT NOT NULL DEFAULT 'working',   -- warmup | working | backoff | top | amrap | etc.
+  is_completed INTEGER NOT NULL DEFAULT 0,
+
+  reps INTEGER,
+  weight REAL,
+  weight_unit TEXT,                            -- 'kg' | 'lb' etc. (store explicitly, don't assume)
+  rpe REAL,
+  rir REAL,
+  rest_sec INTEGER,
+  tempo TEXT,
+  notes TEXT,
+
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  -- local-only
+  dirty INTEGER NOT NULL DEFAULT 0,
+  last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  deleted_at TEXT,
+  sync_error TEXT,
+
+  FOREIGN KEY (workout_exercise_id) REFERENCES workout_exercises_local(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_wset_exercise_order
+  ON workout_sets_local(workout_exercise_id, order_index);
+
+CREATE INDEX IF NOT EXISTS idx_wset_exercise
+  ON workout_sets_local(workout_exercise_id);
+
+CREATE INDEX IF NOT EXISTS idx_wset_dirty
+  ON workout_sets_local(dirty);
+
+CREATE INDEX IF NOT EXISTS idx_wset_deleted
+  ON workout_sets_local(deleted_at);
+
+-- Workout-level Metrics (fast dashboard queries; computed at Save time)
+CREATE TABLE IF NOT EXISTS workout_metrics_local (
+  workout_id TEXT PRIMARY KEY,
+
+  exercise_count INTEGER NOT NULL DEFAULT 0,
+  set_count_total INTEGER NOT NULL DEFAULT 0,
+  set_count_completed INTEGER NOT NULL DEFAULT 0,
+  rep_count_total INTEGER NOT NULL DEFAULT 0,
+
+  -- Avoid "tonnage": store total weight moved (sum of weight * reps for completed sets)
+  total_weight REAL NOT NULL DEFAULT 0,
+
+  max_weight REAL,
+  avg_rpe REAL,
+  has_notes INTEGER NOT NULL DEFAULT 0,
+
+  -- Optional rollups (keep JSON for flexible categorization)
+  total_weight_by_category_json TEXT,
+  set_count_by_category_json TEXT,
+
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  -- local-only
+  dirty INTEGER NOT NULL DEFAULT 0,
+  last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  FOREIGN KEY (workout_id) REFERENCES workouts_local(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_wmetrics_dirty
+  ON workout_metrics_local(dirty);
+
+-- Exercise-instance Metrics (fast per-exercise charts; computed at Save time)
+CREATE TABLE IF NOT EXISTS workout_exercise_metrics_local (
+  workout_exercise_id TEXT PRIMARY KEY,
+
+  set_count_total INTEGER NOT NULL DEFAULT 0,
+  set_count_completed INTEGER NOT NULL DEFAULT 0,
+  rep_count_total INTEGER NOT NULL DEFAULT 0,
+
+  total_weight REAL NOT NULL DEFAULT 0,
+  max_weight REAL,
+  avg_rpe REAL,
+
+  -- Optional: store best estimated 1RM for the exercise instance (if you compute it)
+  top_set_e1rm REAL,
+
+  created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+  updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  -- local-only
+  dirty INTEGER NOT NULL DEFAULT 0,
+  last_modified_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')),
+
+  FOREIGN KEY (workout_exercise_id) REFERENCES workout_exercises_local(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_wexmetrics_dirty
+  ON workout_exercise_metrics_local(dirty);
 `;

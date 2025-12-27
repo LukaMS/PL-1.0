@@ -1,9 +1,13 @@
 // services/sync.service.ts
 import { supabase } from "@/lib/supabase";
+import NetInfo from "@react-native-community/netinfo";
+
 import { exerciseCatalogLocalRepo } from "@/repos/exerciseCatalog.local.repo";
 import { outboxLocalRepo, OutboxRow } from "@/repos/outbox.local.repo";
-import { workoutLogLocalRepo } from "@/repos/workoutLog.local.repo";
-import NetInfo from "@react-native-community/netinfo";
+
+// NEW: workout repos (your new normalized tables)
+import { workoutLocalRepo } from "@/repos/workout.local.repo";
+import { workoutSaveService } from "./workoutSave.service";
 
 async function isOnline() {
   const s = await NetInfo.fetch();
@@ -29,8 +33,6 @@ class SyncService {
       if (!job) return;
 
       const ok = await this.processOne(job);
-
-      // Stop on first failure to avoid hammering / ordering issues
       if (!ok) return;
     }
   }
@@ -38,6 +40,21 @@ class SyncService {
   private async processOne(job: OutboxRow): Promise<boolean> {
     try {
       if (job.op === "upsert") {
+        // ✅ NEW: one-shot workout save
+        if (job.table_name === "workout_save") {
+          const payload = await workoutSaveService.buildSavePayload(
+            job.record_id
+          );
+
+          const { error } = await supabase.rpc("save_workout", { payload });
+          if (error) throw error;
+
+          await workoutLocalRepo.markClean(job.record_id);
+          await outboxLocalRepo.remove(job.id);
+          return true;
+        }
+
+        // Existing “normal” upsert jobs
         const payload = job.payload_json ? JSON.parse(job.payload_json) : null;
         if (!payload) throw new Error("Missing payload_json for upsert");
 
@@ -53,10 +70,6 @@ class SyncService {
           if (error) throw error;
         }
 
-        // ✅ mark local clean for tables we own locally
-        if (job.table_name === "workout_logs") {
-          await workoutLogLocalRepo.markClean(job.record_id);
-        }
         if (job.table_name === "user_exercises") {
           await exerciseCatalogLocalRepo.markClean({
             source: "user",
@@ -71,7 +84,6 @@ class SyncService {
           .delete()
           .eq("id", job.record_id);
         if (error) throw error;
-        // (optional) mark local deleted_at etc later
       }
 
       await outboxLocalRepo.remove(job.id);
@@ -80,10 +92,11 @@ class SyncService {
       const msg = e?.message ?? "Unknown sync error";
       await outboxLocalRepo.markFailed(job.id, msg);
 
-      // optional: write sync_error onto local row
-      if (job.table_name === "workout_logs") {
-        await workoutLogLocalRepo.setSyncError(job.record_id, msg);
+      // if it was a workout save job, store error on the workout row (best UX)
+      if (job.table_name === "workout_save") {
+        await workoutLocalRepo.setSyncError(job.record_id, msg);
       }
+
       if (job.table_name === "user_exercises") {
         await exerciseCatalogLocalRepo.setSyncError(
           { source: "user", id: job.record_id },

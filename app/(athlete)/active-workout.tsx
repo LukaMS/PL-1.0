@@ -1,15 +1,27 @@
-import { useActiveWorkout } from "@/providers/ActiveWorkout.provider";
-import { exerciseCatalogService } from "@/services/exerciseCatalog.service";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { useColorScheme } from "react-native";
 import { H2, Paragraph, YStack } from "tamagui";
 
 import { ActiveWorkoutScreenUI } from "@/components/athlete/Workout/ActiveWorkoutScreen";
+import { exerciseCatalogService } from "@/services/exerciseCatalog.service";
+
+import { workoutLocalRepo } from "@/repos/workout.local.repo";
+import { workoutExerciseLocalRepo } from "@/repos/workoutExercises.local.repo";
+import { workoutSetLocalRepo } from "@/repos/workoutSets.local.repo";
+
+import { workoutSaveService } from "@/services/workoutSave.service";
+import { workoutSessionService } from "@/services/workoutSession.service";
 
 type CatalogRow = {
   id: string;
-  source: string;
+  source: "global" | "user" | string;
   name: string;
   category?: string | null;
   description?: string | null;
@@ -23,64 +35,120 @@ function formatTime(n: number) {
   return `${mm}:${ss}`;
 }
 
-function inferStartMs(payload: any): number {
-  const candidates = [
-    payload?.started_at,
-    payload?.started_at_utc,
-    payload?.startedAt,
-    payload?.startedAtMs,
-    payload?.created_at,
-    payload?.createdAt,
-  ].filter(Boolean);
+function parseStartMs(startedAt: string | null | undefined) {
+  if (!startedAt) return Date.now();
+  const ms = Date.parse(startedAt);
+  return Number.isNaN(ms) ? Date.now() : ms;
+}
 
-  for (const c of candidates) {
-    if (typeof c === "number" && Number.isFinite(c)) {
-      // could be seconds or ms; assume seconds if too small
-      return c < 10_000_000_000 ? c * 1000 : c;
-    }
-    if (typeof c === "string") {
-      const ms = Date.parse(c);
-      if (!Number.isNaN(ms)) return ms;
-    }
+function groupSetsByExerciseId(
+  sets: Array<{
+    workout_exercise_id: string;
+  }>
+) {
+  const map: Record<string, any[]> = {};
+  for (const s of sets) {
+    const k = s.workout_exercise_id;
+    if (!map[k]) map[k] = [];
+    map[k].push(s);
   }
-
-  return Date.now();
+  return map;
 }
 
 export default function ActiveWorkoutScreen() {
   const router = useRouter();
   const params = useLocalSearchParams<{ id?: string }>();
-  const { state, actions } = useActiveWorkout();
 
   const scheme = useColorScheme();
-  const isDark = scheme === "light";
+  const isDark = scheme === "dark";
 
-  const payload = state.payload;
+  const workoutId = params.id;
 
-  useEffect(() => {
-    (async () => {
-      await actions.ensureCatalogReady();
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
-      if (
-        params.id &&
-        (!state.workoutLogId || state.workoutLogId !== params.id)
-      ) {
-        await actions.loadWorkout(params.id);
-      }
-    })();
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [params.id]);
+  const [workoutRow, setWorkoutRow] = useState<any | null>(null);
+  const [exerciseRows, setExerciseRows] = useState<any[]>([]);
+  const [setsByExerciseId, setSetsByExerciseId] = useState<
+    Record<string, any[]>
+  >({});
 
-  const startMsRef = useRef<number | null>(null);
+  // timer
+  const startMsRef = useRef<number>(Date.now());
   const [elapsedSec, setElapsedSec] = useState(0);
 
-  const workoutKey = params.id ?? state.workoutLogId ?? "active";
+  // notes (debounced local write)
+  const [notes, setNotes] = useState("");
+  const notesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  // picker/catalog
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [catalog, setCatalog] = useState<CatalogRow[]>([]);
+
+  const loadCatalog = async () => {
+    const rows = await exerciseCatalogService.search({ query: "", limit: 500 });
+    setCatalog(rows as any);
+  };
+
+  const refreshWorkoutTree = useCallback(
+    async (id: string) => {
+      const w = await workoutLocalRepo.getById(id);
+      if (!w) {
+        setWorkoutRow(null);
+        setExerciseRows([]);
+        setSetsByExerciseId({});
+        return;
+      }
+
+      const ex = await workoutExerciseLocalRepo.listByWorkoutId(id);
+      const exIds = ex.map((e: any) => e.id);
+
+      const sets =
+        exIds.length > 0
+          ? await workoutSetLocalRepo.listByWorkoutExerciseIds(exIds)
+          : [];
+
+      const grouped = groupSetsByExerciseId(sets);
+
+      setWorkoutRow(w);
+      setExerciseRows(ex);
+      setSetsByExerciseId(grouped);
+
+      // sync notes draft -> UI state
+      setNotes(w.notes ?? "");
+
+      // timer baseline
+      startMsRef.current = parseStartMs(w.started_at);
+    },
+    [setWorkoutRow, setExerciseRows, setSetsByExerciseId]
+  );
+
+  // initial load
   useEffect(() => {
-    if (!payload) return;
+    (async () => {
+      try {
+        setLoading(true);
+        setError(null);
 
-    // reset timer when you load a different workout
-    startMsRef.current = inferStartMs(payload);
+        if (!workoutId) {
+          setWorkoutRow(null);
+          setLoading(false);
+          return;
+        }
+
+        await refreshWorkoutTree(workoutId);
+      } catch (e: any) {
+        setError(e?.message ?? "Failed to load workout");
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [workoutId, refreshWorkoutTree]);
+
+  // timer tick
+  useEffect(() => {
+    if (!workoutRow) return;
 
     const tick = () => {
       const start = startMsRef.current ?? Date.now();
@@ -91,77 +159,104 @@ export default function ActiveWorkoutScreen() {
     tick();
     const intervalId = setInterval(tick, 1000);
     return () => clearInterval(intervalId);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [workoutKey]);
+  }, [workoutRow?.id]);
 
-  // ---- Notes (keep UI snappy, commit draft with a small debounce)
-  const [notes, setNotes] = useState("");
-  const notesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // map db rows -> UI shape (keep same UI component)
+  const workout = useMemo(() => {
+    if (!workoutRow) return null;
+    return {
+      id: workoutRow.id,
+      name: workoutRow.title_snapshot ?? "Active Workout",
+    };
+  }, [workoutRow]);
 
-  useEffect(() => {
-    setNotes(payload?.notes ?? "");
-  }, [payload?.notes]);
+  const exercises = useMemo(() => {
+    return exerciseRows.map((ex: any) => {
+      const sets = (setsByExerciseId[ex.id] ?? []).slice().sort((a, b) => {
+        return (a.order_index ?? 0) - (b.order_index ?? 0);
+      });
 
+      return {
+        id: ex.id,
+        exercise: {
+          id: ex.exercise_id ?? ex.id,
+          name: ex.name_snapshot,
+          category: ex.category_snapshot ?? "uncategorized",
+        },
+        sets: sets.map((s: any) => ({
+          id: s.id,
+          set_number: (s.order_index ?? 0) + 1,
+          weight: s.weight ?? null,
+          reps: s.reps ?? null,
+          rpe: s.rpe ?? null,
+          completed: !!s.is_completed,
+        })),
+      };
+    });
+  }, [exerciseRows, setsByExerciseId]);
+
+  // notes handling (local write + small debounce to avoid hammering)
   const setNotesAndPersist = (t: string) => {
     setNotes(t);
-    actions.updateNotesLocal(t);
+
+    if (!workoutId) return;
 
     if (notesDebounceRef.current) clearTimeout(notesDebounceRef.current);
     notesDebounceRef.current = setTimeout(() => {
-      // don’t await to keep UX snappy
-      actions.commitDraft();
-    }, 600);
+      // fire and forget; UI stays snappy
+      workoutSessionService.updateWorkoutNotes(workoutId, t).catch(() => {});
+      // refresh workout row to reflect any repo-level touch
+      refreshWorkoutTree(workoutId).catch(() => {});
+    }, 400);
   };
 
-  // ---- Exercise picker (feed the demo picker sheet with a list)
-  const [pickerOpen, setPickerOpen] = useState(false);
-  const [catalog, setCatalog] = useState<CatalogRow[]>([]);
-
-  const loadCatalog = async () => {
-    const rows = await exerciseCatalogService.search({ query: "", limit: 500 });
-    setCatalog(rows);
-  };
-
-  // ---- Map your real payload -> the demo UI shape
-  const workout = useMemo(() => {
-    if (!payload) return null;
-    return {
-      id: params.id ?? state.workoutLogId ?? "active",
-      name: payload.title_snapshot ?? "Active Workout",
-    };
-  }, [payload?.title_snapshot, params.id, state.workoutLogId]);
-
-  const exercises = useMemo(() => {
-    if (!payload) return [];
-
-    return (payload.exercises ?? []).map((ex: any) => ({
-      id: ex.workout_exercise_id,
-      exercise: {
-        id: ex.exercise_id ?? ex.workout_exercise_id,
-        name: ex.name_snapshot,
-        category: ex.category_snapshot ?? "uncategorized",
-      },
-      sets: (ex.sets ?? []).map((s: any) => ({
-        id: s.set_id,
-        set_number: s.set_number,
-        weight: s.weight ?? null,
-        reps: s.reps ?? null,
-        rpe: s.rpe ?? null,
-        completed: !!s.completed,
-      })),
-    }));
-  }, [payload]);
-
-  const handleUpdateSet = React.useCallback(
+  const handleUpdateSet = useCallback(
     (setId: string, _exerciseId: string, updates: any) => {
-      actions.updateSetLocal(setId, updates);
-      actions.commitDraft();
+      // Optimistically update local UI state first
+      setSetsByExerciseId((prev) => {
+        const next = { ...prev };
+        for (const exId of Object.keys(next)) {
+          const arr = next[exId];
+          const idx = arr.findIndex((x: any) => x.id === setId);
+          if (idx >= 0) {
+            next[exId] = arr.map((x: any, i: number) => {
+              if (i !== idx) return x;
+              return {
+                ...x,
+                weight: updates.weight ?? x.weight,
+                reps: updates.reps ?? x.reps,
+                rpe: updates.rpe ?? x.rpe,
+                is_completed:
+                  typeof updates.completed === "boolean"
+                    ? updates.completed
+                      ? 1
+                      : 0
+                    : x.is_completed,
+              };
+            });
+            break;
+          }
+        }
+        return next;
+      });
+
+      // Persist to SQLite
+      workoutSessionService
+        .updateSet(setId, {
+          ...(updates.weight !== undefined ? { weight: updates.weight } : {}),
+          ...(updates.reps !== undefined ? { reps: updates.reps } : {}),
+          ...(updates.rpe !== undefined ? { rpe: updates.rpe } : {}),
+          ...(typeof updates.completed === "boolean"
+            ? { is_completed: updates.completed ? 1 : 0 }
+            : {}),
+        } as any)
+        .catch(() => {});
     },
-    [actions]
+    []
   );
 
   // ---- Loading / empty states
-  if (state.loading) {
+  if (loading) {
     return (
       <YStack flex={1} padding="$4" justifyContent="center" alignItems="center">
         <Paragraph>Loading…</Paragraph>
@@ -169,23 +264,22 @@ export default function ActiveWorkoutScreen() {
     );
   }
 
-  if (!payload) {
+  if (!workoutId || !workoutRow) {
     return (
       <YStack flex={1} padding="$4" gap="$4">
         <H2>No active workout</H2>
         <Paragraph opacity={0.7}>
           If you expected a workout here, try going back and starting one again.
         </Paragraph>
-        {!!state.error && <Paragraph color="$red10">{state.error}</Paragraph>}
+        {!!error && <Paragraph color="$red10">{error}</Paragraph>}
       </YStack>
     );
   }
 
-  // ---- Wire demo UI handlers to real actions
   return (
     <ActiveWorkoutScreenUI
       isDark={isDark}
-      saving={state.saving}
+      saving={saving}
       workout={workout}
       elapsedSec={elapsedSec}
       formatTime={formatTime}
@@ -194,34 +288,75 @@ export default function ActiveWorkoutScreen() {
       setNotes={setNotesAndPersist}
       pickerOpen={pickerOpen}
       setPickerOpen={setPickerOpen}
-      catalog={catalog as any} // contains {source} too, which is fine
+      catalog={catalog as any}
       loadCatalog={loadCatalog}
       handleCancel={() => router.back()}
       handleFinish={async () => {
-        await actions.finishWorkout();
-        router.back();
+        try {
+          setSaving(true);
+          setError(null);
+          await workoutSaveService.saveWorkout(workoutRow.id);
+          router.back();
+        } catch (e: any) {
+          setError(e?.message ?? "Failed to save workout");
+        } finally {
+          setSaving(false);
+        }
       }}
-      handleDeleteExercise={(id) => {
-        actions.deleteExercise(id);
-        actions.commitDraft();
+      handleDeleteExercise={async (exerciseInstanceId) => {
+        try {
+          await workoutSessionService.softDeleteExercise(exerciseInstanceId);
+          await refreshWorkoutTree(workoutRow.id);
+        } catch (e: any) {
+          setError(e?.message ?? "Failed to delete exercise");
+        }
       }}
       handleAddExercise={async (e: any) => {
-        await actions.addExercise({
-          source: e.source, // comes from catalog rows
-          id: e.id,
-          name: e.name,
-          category: e.category ?? null,
-        });
-        setPickerOpen(false);
-        actions.commitDraft();
+        try {
+          await workoutSessionService.addExercise({
+            workoutId: workoutRow.id,
+            exerciseSource: (e.source as any) ?? null,
+            exerciseId: e.id ?? null,
+            nameSnapshot: e.name,
+            categorySnapshot: e.category ?? null,
+            equipmentSnapshot: null,
+            variationSnapshot: null,
+            notes: null,
+            addDefaultSet: true,
+          });
+          setPickerOpen(false);
+          await refreshWorkoutTree(workoutRow.id);
+        } catch (err: any) {
+          setError(err?.message ?? "Failed to add exercise");
+        }
       }}
-      handleAddSet={async (exerciseId) => {
-        await actions.addSet(exerciseId);
-        actions.commitDraft();
+      handleAddSet={async (exerciseInstanceId) => {
+        try {
+          await workoutSessionService.addSet({
+            workoutExerciseId: exerciseInstanceId,
+            setType: "working",
+            isCompleted: 0,
+            reps: null,
+            weight: null,
+            weightUnit: null,
+            rpe: null,
+            rir: null,
+            restSec: null,
+            tempo: null,
+            notes: null,
+          });
+          await refreshWorkoutTree(workoutRow.id);
+        } catch (e: any) {
+          setError(e?.message ?? "Failed to add set");
+        }
       }}
       handleDeleteSet={async (setId) => {
-        await actions.deleteSet(setId);
-        actions.commitDraft();
+        try {
+          await workoutSessionService.softDeleteSet(setId);
+          await refreshWorkoutTree(workoutRow.id);
+        } catch (e: any) {
+          setError(e?.message ?? "Failed to delete set");
+        }
       }}
       handleUpdateSet={handleUpdateSet}
     />

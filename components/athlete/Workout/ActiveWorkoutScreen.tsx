@@ -76,6 +76,93 @@ type Props = {
   ) => Promise<void> | void;
 };
 
+const ExerciseList = React.memo(function ExerciseList({
+  exercises,
+  palette,
+  saving,
+  handleDeleteExercise,
+  handleAddSet,
+  handleDeleteSet,
+  handleUpdateSet,
+}: {
+  exercises: any[];
+  palette: any;
+  saving: boolean;
+  handleDeleteExercise: (id: string) => void;
+  handleAddSet: (exerciseId: string) => Promise<void>;
+  handleDeleteSet: (setId: string, exerciseId: string) => Promise<void>;
+  handleUpdateSet: (setId: string, exerciseId: string, updates: any) => void;
+}) {
+  return (
+    <FlatList
+      data={exercises}
+      keyExtractor={(item) => item.id}
+      contentContainerStyle={{ padding: 16, paddingBottom: 130 }}
+      keyboardShouldPersistTaps="handled"
+      renderItem={({ item }) => (
+        <ExerciseCard
+          palette={palette}
+          saving={saving}
+          ex={item}
+          onDeleteExercise={() => handleDeleteExercise(item.id)}
+          onAddSet={() => handleAddSet(item.id)}
+          onDeleteSet={(setId) => handleDeleteSet(setId, item.id)}
+          onUpdateSet={(setId, updates) =>
+            handleUpdateSet(setId, item.id, updates)
+          }
+        />
+      )}
+    />
+  );
+});
+
+function CellInput({
+  value,
+  onChangeText,
+  onCommit,
+  placeholder,
+  palette,
+  locked,
+  saving,
+  onFocus,
+  onBlur,
+}: {
+  value: string;
+  onChangeText: (t: string) => void;
+  onCommit: () => void;
+  placeholder: string;
+  palette: any;
+  locked: boolean;
+  saving: boolean;
+  onFocus?: () => void;
+  onBlur?: () => void;
+}) {
+  return (
+    <Input
+      value={value}
+      onChangeText={onChangeText}
+      onBlur={() => {
+        onCommit();
+        onBlur?.();
+      }}
+      onFocus={onFocus}
+      placeholder={placeholder}
+      placeholderTextColor={palette.sub}
+      keyboardType="numeric"
+      editable={!saving && !locked}
+      textAlign="center"
+      height={40}
+      borderRadius="$8"
+      backgroundColor={locked ? "rgba(255,255,255,0.04)" : "transparent"}
+      borderWidth={1}
+      borderColor={palette.stroke}
+      color={locked ? palette.sub : palette.text}
+      fontWeight="900"
+      flex={1}
+    />
+  );
+}
+
 export function ActiveWorkoutScreenUI({
   isDark,
   saving,
@@ -214,45 +301,6 @@ export function ActiveWorkoutScreenUI({
       </XStack>
     </BlurView>
   );
-
-  const ExerciseList = React.memo(function ExerciseList({
-    exercises,
-    palette,
-    saving,
-    handleDeleteExercise,
-    handleAddSet,
-    handleDeleteSet,
-    handleUpdateSet,
-  }: {
-    exercises: any[];
-    palette: any;
-    saving: boolean;
-    handleDeleteExercise: (id: string) => void;
-    handleAddSet: (exerciseId: string) => Promise<void>;
-    handleDeleteSet: (setId: string, exerciseId: string) => Promise<void>;
-    handleUpdateSet: (setId: string, exerciseId: string, updates: any) => void;
-  }) {
-    return (
-      <FlatList
-        data={exercises}
-        keyExtractor={(item) => item.id}
-        contentContainerStyle={{ padding: 16, paddingBottom: 130 }}
-        renderItem={({ item }) => (
-          <ExerciseCard
-            palette={palette}
-            saving={saving}
-            ex={item}
-            onDeleteExercise={() => handleDeleteExercise(item.id)}
-            onAddSet={() => handleAddSet(item.id)}
-            onDeleteSet={(setId) => handleDeleteSet(setId, item.id)}
-            onUpdateSet={(setId, updates) =>
-              handleUpdateSet(setId, item.id, updates)
-            }
-          />
-        )}
-      />
-    );
-  });
 
   return (
     <View style={{ flex: 1, backgroundColor: palette.bgA }}>
@@ -588,37 +636,6 @@ function SetRow({
     return Number.isFinite(n) ? n : null;
   };
 
-  const CellInput = ({
-    value,
-    onChangeText,
-    onCommit,
-    placeholder,
-  }: {
-    value: string;
-    onChangeText: (t: string) => void;
-    onCommit: () => void;
-    placeholder: string;
-  }) => (
-    <Input
-      value={value}
-      onChangeText={onChangeText}
-      onBlur={onCommit}
-      placeholder={placeholder}
-      placeholderTextColor={palette.sub}
-      keyboardType="numeric"
-      editable={!saving && !locked}
-      textAlign="center"
-      height={40}
-      borderRadius="$8"
-      backgroundColor={locked ? "rgba(255,255,255,0.04)" : "transparent"}
-      borderWidth={1}
-      borderColor={palette.stroke}
-      color={locked ? palette.sub : palette.text}
-      fontWeight="900"
-      flex={1}
-    />
-  );
-
   return (
     <Swipeable
       enabled={!saving}
@@ -674,6 +691,9 @@ function SetRow({
         <CellInput
           value={wt}
           placeholder="—"
+          palette={palette}
+          locked={locked}
+          saving={saving}
           onChangeText={(t) => !locked && setWt(t)}
           onCommit={() => {
             if (saving || locked) return;
@@ -685,6 +705,9 @@ function SetRow({
         <CellInput
           value={rp}
           placeholder="—"
+          palette={palette}
+          locked={locked}
+          saving={saving}
           onChangeText={(t) => !locked && setRp(t)}
           onCommit={() => {
             if (saving || locked) return;
@@ -696,6 +719,9 @@ function SetRow({
         <CellInput
           value={rpe}
           placeholder="—"
+          palette={palette}
+          locked={locked}
+          saving={saving}
           onChangeText={(t) => !locked && setRpe(t)}
           onCommit={() => {
             if (saving || locked) return;

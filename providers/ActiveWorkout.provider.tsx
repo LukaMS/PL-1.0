@@ -1,9 +1,6 @@
-// providers/activeWorkout.provider.tsx
+// providers/ActiveWorkout.provider.tsx
+import { getDb } from "@/lib/db";
 import { supabase } from "@/lib/supabase";
-import { workoutLogLocalRepo } from "@/repos/workoutLog.local.repo";
-import { exerciseCatalogService } from "@/services/exerciseCatalog.service";
-import { workoutLogService } from "@/services/workoutLog.service";
-import type { WorkoutLogPayload } from "@/types/workout.types";
 import React, {
   createContext,
   useCallback,
@@ -14,13 +11,39 @@ import React, {
   useState,
 } from "react";
 
-// Adjust this import depending on how you export syncService
+import { exerciseCatalogService } from "@/services/exerciseCatalog.service";
 import { syncService } from "@/services/sync.service";
+
+import { workoutSaveService } from "@/services/workoutSave.service";
+import { workoutSessionService } from "@/services/workoutSession.service";
+
+import type { ExerciseSource } from "@/repos/workoutExercises.local.repo";
+
+type ActiveWorkoutPayload = {
+  title_snapshot: string;
+  notes: string | null;
+  started_at: string;
+  exercises: Array<{
+    workout_exercise_id: string;
+    exercise_source: ExerciseSource | null;
+    exercise_id: string | null;
+    name_snapshot: string;
+    category_snapshot: string | null;
+    sets: Array<{
+      set_id: string;
+      set_number: number; // 1-based for UI
+      weight: number | null;
+      reps: number | null;
+      rpe: number | null;
+      completed: boolean;
+    }>;
+  }>;
+};
 
 type ActiveWorkoutState = {
   userId: string | null;
-  workoutLogId: string | null;
-  payload: WorkoutLogPayload | null;
+  workoutId: string | null;
+  payload: ActiveWorkoutPayload | null;
   loading: boolean;
   saving: boolean;
   error: string | null;
@@ -29,7 +52,7 @@ type ActiveWorkoutState = {
 type ActiveWorkoutActions = {
   ensureCatalogReady(): Promise<void>;
 
-  startWorkout(title?: string): Promise<string>; // returns log id
+  startWorkout(title?: string): Promise<string>;
   loadWorkout(id: string): Promise<void>;
   clearActive(): void;
 
@@ -39,15 +62,26 @@ type ActiveWorkoutActions = {
     name: string;
     category?: string | null;
   }): Promise<void>;
+
   deleteExercise(workoutExerciseId: string): Promise<void>;
 
   addSet(workoutExerciseId: string): Promise<void>;
   deleteSet(setId: string): Promise<void>;
 
-  updateSetLocal(setId: string, updates: any): void; // immediate UI
-  commitDraft(): Promise<void>; // call on blur/end-editing
+  updateSetLocal(
+    setId: string,
+    _workoutExerciseId: string,
+    updates: {
+      weight?: number | null;
+      reps?: number | null;
+      rpe?: number | null;
+      completed?: boolean;
+    }
+  ): void;
 
-  updateNotesLocal(text: string): void; // immediate UI
+  commitDraft(): Promise<void>;
+
+  updateNotesLocal(text: string): void;
   finishWorkout(): Promise<void>;
 };
 
@@ -61,6 +95,102 @@ async function getAuthedUserId(): Promise<string | null> {
   return data.user?.id ?? null;
 }
 
+/**
+ * Build the UI payload from normalized local tables.
+ * Soft delete rule: only rows with deleted_at IS NULL are included.
+ */
+async function buildPayloadFromDb(
+  workoutId: string
+): Promise<ActiveWorkoutPayload | null> {
+  const db = await getDb();
+
+  const workout = await db.getFirstAsync<{
+    id: string;
+    title_snapshot: string;
+    notes: string | null;
+    started_at: string;
+    deleted_at: string | null;
+  }>(
+    `SELECT id, title_snapshot, notes, started_at, deleted_at FROM workouts_local WHERE id = ? LIMIT 1`,
+    [workoutId]
+  );
+
+  if (!workout || workout.deleted_at) return null;
+
+  const exercises = await db.getAllAsync<{
+    id: string;
+    exercise_source: ExerciseSource | null;
+    exercise_id: string | null;
+    name_snapshot: string;
+    category_snapshot: string | null;
+    order_index: number;
+  }>(
+    `
+    SELECT id, exercise_source, exercise_id, name_snapshot, category_snapshot, order_index
+    FROM workout_exercises_local
+    WHERE workout_id = ? AND deleted_at IS NULL
+    ORDER BY order_index ASC
+    `,
+    [workoutId]
+  );
+
+  const exerciseIds = exercises.map((e) => e.id);
+
+  let sets: Array<{
+    id: string;
+    workout_exercise_id: string;
+    order_index: number;
+    reps: number | null;
+    weight: number | null;
+    rpe: number | null;
+    is_completed: 0 | 1;
+  }> = [];
+
+  if (exerciseIds.length > 0) {
+    const placeholders = exerciseIds.map(() => "?").join(",");
+    sets = await db.getAllAsync(
+      `
+      SELECT id, workout_exercise_id, order_index, reps, weight, rpe, is_completed
+      FROM workout_sets_local
+      WHERE deleted_at IS NULL AND workout_exercise_id IN (${placeholders})
+      ORDER BY workout_exercise_id ASC, order_index ASC
+      `,
+      exerciseIds
+    );
+  }
+
+  const setsByExercise = new Map<string, typeof sets>();
+  for (const s of sets) {
+    const arr = setsByExercise.get(s.workout_exercise_id) ?? [];
+    arr.push(s);
+    setsByExercise.set(s.workout_exercise_id, arr);
+  }
+
+  return {
+    title_snapshot: workout.title_snapshot ?? "Workout",
+    notes: workout.notes ?? null,
+    started_at: workout.started_at,
+    exercises: exercises.map((ex) => {
+      const exSets = setsByExercise.get(ex.id) ?? [];
+      return {
+        workout_exercise_id: ex.id,
+        exercise_source: ex.exercise_source ?? null,
+        exercise_id: ex.exercise_id ?? null,
+        name_snapshot: ex.name_snapshot,
+        category_snapshot: ex.category_snapshot ?? null,
+        sets: exSets.map((s, idx) => ({
+          set_id: s.id,
+          set_number: idx + 1,
+          weight: s.weight ?? null,
+          reps: s.reps ?? null,
+          rpe: s.rpe ?? null,
+          completed: s.is_completed === 1,
+        })),
+      };
+    }),
+  };
+}
+
 export function ActiveWorkoutProvider({
   children,
 }: {
@@ -68,7 +198,7 @@ export function ActiveWorkoutProvider({
 }) {
   const [state, setState] = useState<ActiveWorkoutState>({
     userId: null,
-    workoutLogId: null,
+    workoutId: null,
     payload: null,
     loading: true,
     saving: false,
@@ -77,11 +207,13 @@ export function ActiveWorkoutProvider({
 
   const notesDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
+  const setSaving = (saving: boolean) => setState((s) => ({ ...s, saving }));
+  const setError = (error: string | null) => setState((s) => ({ ...s, error }));
+
   useEffect(() => {
     (async () => {
       const uid = await getAuthedUserId();
       setState((s) => ({ ...s, userId: uid, loading: false }));
-      // seed catalog once per app launch
       await exerciseCatalogService.ensureSeeded();
     })();
   }, []);
@@ -90,8 +222,10 @@ export function ActiveWorkoutProvider({
     await exerciseCatalogService.ensureSeeded();
   }, []);
 
-  const setSaving = (saving: boolean) => setState((s) => ({ ...s, saving }));
-  const setError = (error: string | null) => setState((s) => ({ ...s, error }));
+  const refreshFromDb = useCallback(async (workoutId: string) => {
+    const payload = await buildPayloadFromDb(workoutId);
+    setState((s) => ({ ...s, payload }));
+  }, []);
 
   const loadWorkout = useCallback(
     async (id: string) => {
@@ -101,11 +235,10 @@ export function ActiveWorkoutProvider({
         const uid = state.userId ?? (await getAuthedUserId());
         if (!uid) throw new Error("Not signed in");
 
-        const row = await workoutLogLocalRepo.getById(id);
-        if (!row) throw new Error("Workout not found locally");
+        const payload = await buildPayloadFromDb(id);
+        if (!payload) throw new Error("Workout not found locally");
 
-        const payload = JSON.parse(row.payload_json) as WorkoutLogPayload;
-        setState((s) => ({ ...s, workoutLogId: id, payload, userId: uid }));
+        setState((s) => ({ ...s, workoutId: id, payload, userId: uid }));
       } catch (e: any) {
         setError(e?.message ?? "Failed to load workout");
       } finally {
@@ -123,13 +256,14 @@ export function ActiveWorkoutProvider({
         const uid = state.userId ?? (await getAuthedUserId());
         if (!uid) throw new Error("Not signed in");
 
-        const { id, payload } = await workoutLogService.startWorkout({
+        const id = await workoutSessionService.createSession({
           athleteId: uid,
-          titleSnapshot: title?.trim() || "Workout",
+          title: title?.trim() || "Workout",
           templateId: null,
         });
 
-        setState((s) => ({ ...s, workoutLogId: id, payload, userId: uid }));
+        const payload = await buildPayloadFromDb(id);
+        setState((s) => ({ ...s, workoutId: id, payload, userId: uid }));
         return id;
       } catch (e: any) {
         setError(e?.message ?? "Failed to start workout");
@@ -142,30 +276,22 @@ export function ActiveWorkoutProvider({
   );
 
   const clearActive = useCallback(() => {
-    setState((s) => ({ ...s, workoutLogId: null, payload: null, error: null }));
+    setState((s) => ({ ...s, workoutId: null, payload: null, error: null }));
   }, []);
 
+  /**
+   * "Draft commit" in the new model:
+   * you already wrote to local tables; this is just a cheap refresh to keep UI consistent.
+   */
   const commitDraft = useCallback(async () => {
-    const uid = state.userId;
-    const id = state.workoutLogId;
-    const payload = state.payload;
-    if (!uid || !id || !payload) return;
-
-    setSaving(true);
-    setError(null);
+    const workoutId = state.workoutId;
+    if (!workoutId) return;
     try {
-      await workoutLogService.saveDraft({
-        workoutLogId: id,
-        athleteId: uid,
-        payload,
-        status: "in_progress",
-      });
-    } catch (e: any) {
-      setError(e?.message ?? "Failed to save draft");
-    } finally {
-      setSaving(false);
+      await refreshFromDb(workoutId);
+    } catch {
+      // ignore refresh failures; local writes are already committed
     }
-  }, [state.userId, state.workoutLogId, state.payload]);
+  }, [state.workoutId, refreshFromDb]);
 
   const addExercise = useCallback(
     async (ex: {
@@ -174,117 +300,147 @@ export function ActiveWorkoutProvider({
       name: string;
       category?: string | null;
     }) => {
-      const payload = state.payload;
-      if (!payload) return;
+      const workoutId = state.workoutId;
+      if (!workoutId) return;
 
-      const next = workoutLogService.addExercise(payload, {
-        ref: { source: ex.source, id: ex.id },
-        name: ex.name,
-        category: ex.category ?? null,
+      setError(null);
+      await workoutSessionService.addExercise({
+        workoutId,
+        exerciseSource: ex.source,
+        exerciseId: ex.id,
+        nameSnapshot: ex.name,
+        categorySnapshot: ex.category ?? null,
+        addDefaultSet: true,
       });
 
-      setState((s) => ({ ...s, payload: next }));
-
-      // meaningful event → persist
-      await (async () => {
-        await new Promise((r) => setTimeout(r, 0));
-        await commitDraft();
-      })();
+      await refreshFromDb(workoutId);
     },
-    [state.payload, commitDraft]
+    [state.workoutId, refreshFromDb]
   );
 
   const deleteExercise = useCallback(
     async (workoutExerciseId: string) => {
-      const payload = state.payload;
-      if (!payload) return;
+      const workoutId = state.workoutId;
+      if (!workoutId) return;
 
-      const next = workoutLogService.deleteExercise(payload, workoutExerciseId);
-      setState((s) => ({ ...s, payload: next }));
-
-      await new Promise((r) => setTimeout(r, 0));
-      await commitDraft();
+      setError(null);
+      await workoutSessionService.softDeleteExercise(workoutExerciseId);
+      await refreshFromDb(workoutId);
     },
-    [state.payload, commitDraft]
+    [state.workoutId, refreshFromDb]
   );
 
   const addSet = useCallback(
     async (workoutExerciseId: string) => {
-      const payload = state.payload;
-      if (!payload) return;
+      const workoutId = state.workoutId;
+      if (!workoutId) return;
 
-      const next = workoutLogService.addSet(payload, workoutExerciseId);
-      setState((s) => ({ ...s, payload: next }));
+      setError(null);
+      await workoutSessionService.addSet({
+        workoutExerciseId,
+        setType: "working",
+        isCompleted: 0,
+        reps: null,
+        weight: null,
+        weightUnit: null,
+        rpe: null,
+        rir: null,
+        restSec: null,
+        tempo: null,
+        notes: null,
+      });
 
-      await new Promise((r) => setTimeout(r, 0));
-      await commitDraft();
+      await refreshFromDb(workoutId);
     },
-    [state.payload, commitDraft]
+    [state.workoutId, refreshFromDb]
   );
 
   const deleteSet = useCallback(
     async (setId: string) => {
-      const payload = state.payload;
-      if (!payload) return;
+      const workoutId = state.workoutId;
+      if (!workoutId) return;
 
-      const next = workoutLogService.deleteSet(payload, setId);
-      setState((s) => ({ ...s, payload: next }));
-
-      await new Promise((r) => setTimeout(r, 0));
-      await commitDraft();
+      setError(null);
+      await workoutSessionService.softDeleteSet(setId);
+      await refreshFromDb(workoutId);
     },
-    [state.payload, commitDraft]
+    [state.workoutId, refreshFromDb]
   );
 
   const updateSetLocal = useCallback(
-    (setId: string, updates: any) => {
+    (setId: string, _workoutExerciseId: string, updates: any) => {
+      const workoutId = state.workoutId;
       const payload = state.payload;
-      if (!payload) return;
+      if (!workoutId || !payload) return;
 
-      const next = workoutLogService.updateSet(payload, setId, updates);
+      // optimistic UI update
+      const next: ActiveWorkoutPayload = {
+        ...payload,
+        exercises: payload.exercises.map((ex) => ({
+          ...ex,
+          sets: ex.sets.map((s) => {
+            if (s.set_id !== setId) return s;
+            return {
+              ...s,
+              weight: "weight" in updates ? updates.weight : s.weight,
+              reps: "reps" in updates ? updates.reps : s.reps,
+              rpe: "rpe" in updates ? updates.rpe : s.rpe,
+              completed:
+                "completed" in updates ? !!updates.completed : s.completed,
+            };
+          }),
+        })),
+      };
       setState((s) => ({ ...s, payload: next }));
 
-      // toggle complete is a "meaningful event" → commit immediately
-      if (typeof updates?.completed === "boolean") {
-        void commitDraft();
-      }
+      // persist to local tables (don’t await; keep UI snappy)
+      void workoutSessionService.updateSet(setId, {
+        weight: "weight" in updates ? updates.weight : undefined,
+        reps: "reps" in updates ? updates.reps : undefined,
+        rpe: "rpe" in updates ? updates.rpe : undefined,
+        is_completed:
+          typeof updates?.completed === "boolean"
+            ? updates.completed
+              ? 1
+              : 0
+            : undefined,
+      } as any);
     },
-    [state.payload, commitDraft]
+    [state.workoutId, state.payload]
   );
 
   const updateNotesLocal = useCallback(
     (text: string) => {
+      const workoutId = state.workoutId;
       const payload = state.payload;
-      if (!payload) return;
+      if (!workoutId || !payload) return;
 
-      const next = workoutLogService.updateNotes(payload, text);
-      setState((s) => ({ ...s, payload: next }));
+      // optimistic UI update
+      setState((s) => ({
+        ...s,
+        payload: s.payload ? { ...s.payload, notes: text } : s.payload,
+      }));
 
-      // debounce notes persistence
       if (notesDebounceRef.current) clearTimeout(notesDebounceRef.current);
       notesDebounceRef.current = setTimeout(() => {
-        void commitDraft();
+        void workoutSessionService.updateWorkoutNotes(workoutId, text || null);
       }, 600);
     },
-    [state.payload, commitDraft]
+    [state.workoutId, state.payload]
   );
 
   const finishWorkout = useCallback(async () => {
+    const workoutId = state.workoutId;
     const uid = state.userId;
-    const id = state.workoutLogId;
-    const payload = state.payload;
-    if (!uid || !id || !payload) return;
+    if (!uid || !workoutId) return;
 
     setSaving(true);
     setError(null);
     try {
-      await workoutLogService.finishWorkout({
-        workoutLogId: id,
-        athleteId: uid,
-        payload,
-      });
+      // finalize + compute metrics + enqueue outbox job
+      await workoutSaveService.saveWorkout(workoutId);
 
-      // kick sync (optional but recommended)
+      // try immediate upload if online
       await syncService.kick();
 
       clearActive();
@@ -294,7 +450,7 @@ export function ActiveWorkoutProvider({
     } finally {
       setSaving(false);
     }
-  }, [state.userId, state.workoutLogId, state.payload, clearActive]);
+  }, [state.workoutId, state.userId, clearActive]);
 
   const value = useMemo(
     () => ({
