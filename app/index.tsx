@@ -23,7 +23,7 @@ export default function Index() {
       try {
         console.log("Hard reset: signing out any existing Supabase session...");
         debugDumpLocalTables();
-        //devWipeWorkouts();
+        // //devWipeWorkouts();
         await purgeAllLocalData();
         await supabase.auth.signOut();
         setOnboardingComplete(null);

@@ -6,9 +6,7 @@ export async function debugDumpLocalTables() {
   const profiles = await db.getAllAsync<any>(`SELECT * FROM profiles`);
   const athlete = await db.getAllAsync<any>(`SELECT * FROM athlete_profiles`);
   const coach = await db.getAllAsync<any>(`SELECT * FROM coach_profiles`);
-  const workouts = await db.getAllAsync<any>(
-    `SELECT * FROM workout_logs_local`
-  );
+  const workouts = await db.getAllAsync<any>(`SELECT * FROM workouts_local`);
   const outbox = await db.getAllAsync<any>(`SELECT * FROM outbox`);
 
   console.log("\n===== LOCAL SQLITE DUMP =====");
@@ -34,10 +32,11 @@ export async function purgeAllLocalData() {
     await db.runAsync(`DELETE FROM profiles`);
 
     // Later:
-    // await db.runAsync(`DELETE FROM workouts`);
-    // await db.runAsync(`DELETE FROM workout_days`);
-    // await db.runAsync(`DELETE FROM sets`);
-    // etc.
+    await db.runAsync(`DELETE FROM workouts_local`);
+    await db.runAsync(`DELETE FROM workout_sets_local`);
+    await db.runAsync(`DELETE FROM workout_metrics_local`);
+    await db.runAsync(`DELETE FROM workout_exercises_local`);
+    await db.runAsync(`DELETE FROM workout_exercise_metrics_local`);
 
     await db.execAsync("COMMIT;");
   } catch (e) {
