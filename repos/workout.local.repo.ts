@@ -1,4 +1,7 @@
 import { getDb } from "@/lib/db";
+import { LocalWorkoutExercise } from "./workoutExercises.local.repo";
+import { LocalWorkoutMetricsRow } from "./workoutMetrics.local.repo";
+import { LocalWorkoutSet } from "./workoutSets.local.repo";
 
 export type LocalWorkoutLogStatus =
   | "draft"
@@ -25,6 +28,13 @@ export type LocalWorkoutRow = {
   last_synced_at: string | null;
   deleted_at: string | null;
   sync_error: string | null;
+};
+
+export type WorkoutDetailsRaw = {
+  workout: LocalWorkoutRow;
+  metrics: LocalWorkoutMetricsRow | null;
+  exercises: LocalWorkoutExercise[];
+  sets: LocalWorkoutSet[];
 };
 
 export type UpsertWorkoutInput = Partial<
@@ -151,6 +161,53 @@ export class WorkoutLocalRepo {
       message,
       id,
     ]);
+  }
+
+  async getRawByWorkoutId(
+    workoutId: string
+  ): Promise<WorkoutDetailsRaw | null> {
+    const db = await getDb();
+
+    const workout =
+      (await db.getFirstAsync<LocalWorkoutRow>(
+        `SELECT * FROM workouts_local WHERE id = ? AND deleted_at IS NULL LIMIT 1`,
+        [workoutId]
+      )) ?? null;
+
+    if (!workout) return null;
+
+    const metrics =
+      (await db.getFirstAsync<LocalWorkoutMetricsRow>(
+        `SELECT * FROM workout_metrics_local WHERE workout_id = ? LIMIT 1`,
+        [workoutId]
+      )) ?? null;
+
+    const exercises = await db.getAllAsync<LocalWorkoutExercise>(
+      `
+      SELECT *
+      FROM workout_exercises_local
+      WHERE workout_id = ?
+        AND deleted_at IS NULL
+      ORDER BY order_index ASC;
+      `,
+      [workoutId]
+    );
+
+    // Get all sets for workout via join (no IN (...) building)
+    const sets = await db.getAllAsync<LocalWorkoutSet>(
+      `
+      SELECT s.*
+      FROM workout_sets_local s
+      JOIN workout_exercises_local e ON e.id = s.workout_exercise_id
+      WHERE e.workout_id = ?
+        AND e.deleted_at IS NULL
+        AND s.deleted_at IS NULL
+      ORDER BY e.order_index ASC, s.order_index ASC;
+      `,
+      [workoutId]
+    );
+
+    return { workout, metrics, exercises, sets };
   }
 }
 

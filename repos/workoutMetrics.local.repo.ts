@@ -26,6 +26,29 @@ export type LocalWorkoutMetricsRow = {
   last_modified_at: string;
 };
 
+export type LocalWorkoutHistorySummaryRow = {
+  workout_id: string;
+
+  // from workouts_local
+  athlete_id: string;
+  status: string; // keep string to avoid coupling; you can tighten later
+  title_snapshot: string;
+  started_at: string;
+  ended_at: string | null;
+  duration_sec: number | null;
+  template_id: string | null;
+
+  // from workout_metrics_local (COALESCE’d)
+  exercise_count: number;
+  set_count_total: number;
+  set_count_completed: number;
+  rep_count_total: number;
+  total_weight: number;
+  max_weight: number | null;
+  avg_rpe: number | null;
+  has_notes: 0 | 1;
+};
+
 export type UpsertWorkoutMetricsInput = Partial<
   Omit<
     LocalWorkoutMetricsRow,
@@ -137,6 +160,72 @@ export class WorkoutMetricsLocalRepo {
       `DELETE FROM workout_metrics_local WHERE workout_id = ?`,
       [workoutId]
     );
+  }
+
+  /**
+   * History page summary rows (fast):
+   * - joins workouts_local for title/dates/order
+   * - left joins metrics (in case metrics not computed yet)
+   */
+  async listHistorySummariesByAthlete(
+    athleteId: string,
+    opts?: {
+      limit?: number;
+      offset?: number;
+      statuses?: string[]; // e.g. ["completed"]
+      includeDeleted?: boolean;
+    }
+  ): Promise<LocalWorkoutHistorySummaryRow[]> {
+    const db = await getDb();
+
+    const limit = opts?.limit ?? 50;
+    const offset = opts?.offset ?? 0;
+
+    const statuses = opts?.statuses?.length ? opts.statuses : ["completed"];
+    const includeDeleted = opts?.includeDeleted ?? false;
+
+    const statusPlaceholders = statuses.map(() => "?").join(", ");
+    const whereDeleted = includeDeleted ? "1=1" : "w.deleted_at IS NULL";
+
+    const sql = `
+      SELECT
+        w.id AS workout_id,
+
+        w.athlete_id,
+        w.status,
+        w.title_snapshot,
+        w.started_at,
+        w.ended_at,
+        w.duration_sec,
+        w.template_id,
+
+        COALESCE(m.exercise_count, 0) AS exercise_count,
+        COALESCE(m.set_count_total, 0) AS set_count_total,
+        COALESCE(m.set_count_completed, 0) AS set_count_completed,
+        COALESCE(m.rep_count_total, 0) AS rep_count_total,
+        COALESCE(m.total_weight, 0) AS total_weight,
+        m.max_weight AS max_weight,
+        m.avg_rpe AS avg_rpe,
+        COALESCE(m.has_notes, 0) AS has_notes
+      FROM workouts_local w
+      LEFT JOIN workout_metrics_local m
+        ON m.workout_id = w.id
+      WHERE
+        w.athlete_id = ?
+        AND ${whereDeleted}
+        AND w.status IN (${statusPlaceholders})
+      ORDER BY
+        COALESCE(w.ended_at, w.started_at) DESC
+      LIMIT ?
+      OFFSET ?;
+    `;
+
+    return await db.getAllAsync<LocalWorkoutHistorySummaryRow>(sql, [
+      athleteId,
+      ...statuses,
+      limit,
+      offset,
+    ]);
   }
 }
 
