@@ -7,6 +7,18 @@ export async function debugDumpLocalTables() {
   const athlete = await db.getAllAsync<any>(`SELECT * FROM athlete_profiles`);
   const coach = await db.getAllAsync<any>(`SELECT * FROM coach_profiles`);
   const workouts = await db.getAllAsync<any>(`SELECT * FROM workouts_local`);
+  const workoutExercises = await db.getAllAsync<any>(
+    `SELECT * FROM workout_exercises_local`
+  );
+  const workoutSets = await db.getAllAsync<any>(
+    `SELECT * FROM workout_sets_local`
+  );
+  const workoutMetrics = await db.getAllAsync<any>(
+    `SELECT * FROM workout_metrics_local`
+  );
+  const workoutExerciseMetrics = await db.getAllAsync<any>(
+    `SELECT * FROM workout_exercise_metrics_local`
+  );
   const outbox = await db.getAllAsync<any>(`SELECT * FROM outbox`);
 
   console.log("\n===== LOCAL SQLITE DUMP =====");
@@ -15,6 +27,10 @@ export async function debugDumpLocalTables() {
   console.log("coach_profiles:", coach);
   console.log("outbox:", outbox);
   console.log("workouts: ", workouts);
+  console.log("exercises: ", workoutExercises);
+  console.log("sets: ", workoutSets);
+  console.log("metrics: ", workoutMetrics);
+  console.log("exercise metrics: ", workoutExerciseMetrics);
   console.log("===== END DUMP =====\n");
 }
 

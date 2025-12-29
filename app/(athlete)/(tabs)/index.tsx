@@ -1,4 +1,5 @@
 import { useActiveWorkout } from "@/providers/ActiveWorkout.provider";
+import { debugDumpLocalTables } from "@/repos/debug.local.repo";
 import { useRouter } from "expo-router";
 import React from "react";
 import { Button, H2, Paragraph, YStack } from "tamagui";
@@ -10,6 +11,10 @@ export default function IndexScreen() {
   const onStart = async () => {
     const id = await actions.startWorkout("Workout");
     router.push({ pathname: "/(athlete)/active-workout", params: { id } });
+  };
+
+  const dumpTables = () => {
+    debugDumpLocalTables();
   };
 
   return (
@@ -27,6 +32,9 @@ export default function IndexScreen() {
         disabled={state.saving || state.loading}
       >
         Start workout
+      </Button>
+      <Button size="$5" onPress={dumpTables}>
+        Dump
       </Button>
 
       {!!state.error && <Paragraph color="$red10">{state.error}</Paragraph>}
